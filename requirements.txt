@@ -1,8 +1,8 @@
 streamlit
 pandas
 numpy
-openpyxl
-matplotlib
-seaborn
-scikit-learn
 plotly
+scikit-learn
+openpyxl
+requests
+sentence-transformers
