@@ -569,11 +569,13 @@ with tab3:
         if map_plot.empty:
             st.warning("The municipality names in the survey did not match the boundary dataset. Check municipality spelling before interpreting the map.")
         else:
-            fig_map = px.choropleth_mapbox(
+            # Plotly's newer API is choropleth_map (choropleth_mapbox is
+            # unavailable in the deployed Plotly version shown in the user's screenshot).
+            fig_map = px.choropleth_map(
                 map_plot, geojson=boundary_geojson, locations="_join_key", featureidkey="properties._join_key",
                 color="Map value", hover_name="Map Municipality",
                 hover_data={"Map value": ":.1f", "_join_key": False},
-                color_continuous_scale=map_scale, mapbox_style="carto-positron",
+                color_continuous_scale=map_scale, map_style="carto-positron",
                 center={"lat": 8.1, "lon": 126.0}, zoom=7.0, opacity=0.65,
                 title=map_title
             )
