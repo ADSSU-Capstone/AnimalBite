@@ -18,7 +18,6 @@ from sklearn.metrics import make_scorer, accuracy_score, precision_score, recall
 warnings.filterwarnings('ignore')
 
 
-# --- TARGETED REVISION HELPERS: OBJECTIVES 3, 4, AND 6 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_agusan_municipal_geojson():
     """Retrieve official-source municipal boundary features for Agusan del Sur."""
