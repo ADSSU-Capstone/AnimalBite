@@ -463,28 +463,74 @@ with tab3:
     }
     metric_col,metric_label=metric_map[map_metric]
     try:
-        geo_url="https://raw.githubusercontent.com/faeldon/philippines-json-maps/master/latest/geojson/municities/lowres/municities-provdist-1600300000.0.001.json"
-        geo_response=requests.get(geo_url,timeout=20)
+        # Use the maintained ArcGIS municipal-boundary service instead of the
+        # retired/missing GitHub GeoJSON path that returned HTTP 404.
+        # Request GeoJSON directly in WGS84 so Plotly can render it on a map.
+        geo_url = (
+            "https://services.arcgis.com/yP8JAHhUybB6y4EL/ArcGIS/rest/services/"
+            "Philippines_City_Municipality_Administrative_Boundary/FeatureServer/0/query"
+        )
+        geo_params = {
+            "where": "1=1",
+            "outFields": "CITYMUN,OLD_NAME,PROVINCE",
+            "returnGeometry": "true",
+            "outSR": 4326,
+            "f": "geojson",
+        }
+        geo_response = requests.get(geo_url, params=geo_params, timeout=30)
         geo_response.raise_for_status()
-        geo=geo_response.json()
-        for feature in geo.get("features",[]):
-            props=feature.get("properties",{})
-            feature["id"]=str(props.get("adm4_en") or props.get("name") or props.get("NAME_4") or "").strip().lower()
-        mapdata=mt.copy()
-        mapdata["map_name"]=mapdata[muni_col].astype(str).str.strip().str.lower()
-        mapdata["map_name"]=mapdata["map_name"].replace({"lapaz":"la paz","sta. josefa":"santa josefa"})
-        fig_map=px.choropleth_map(
-            mapdata,geojson=geo,locations="map_name",featureidkey="id",color=metric_col,
-            hover_name=muni_col,hover_data={"Respondents":True,metric_col:":.2f","map_name":False},
-            map_style="carto-positron",center={"lat":8.55,"lon":126.0},zoom=7,opacity=0.65,
+        geo = geo_response.json()
+        if not isinstance(geo, dict) or not geo.get("features"):
+            raise ValueError("The boundary service returned no GeoJSON features.")
+
+        def _normalise_muni(value):
+            import re
+            value = str(value or "").strip().lower()
+            value = value.replace("ñ", "n")
+            value = re.sub(r"\b(city|municipality)\b", "", value)
+            value = re.sub(r"[^a-z0-9]", "", value)
+            aliases = {"lapaz": "lapaz", "stajosefa": "santajosefa", "santajosefa": "santajosefa"}
+            return aliases.get(value, value)
+
+        # Keep only Agusan del Sur polygons and attach a stable join key.
+        agusan_features = []
+        for feature in geo.get("features", []):
+            props = feature.get("properties", {}) or {}
+            province = str(props.get("PROVINCE", "")).strip().lower()
+            if province not in {"agusan del sur", "agusandel sur", "agusandelsur"}:
+                continue
+            muni_name = props.get("CITYMUN") or props.get("OLD_NAME")
+            feature["id"] = _normalise_muni(muni_name)
+            if feature["id"]:
+                agusan_features.append(feature)
+        if not agusan_features:
+            raise ValueError("No Agusan del Sur municipality boundaries were returned; check the service fields or province label.")
+        geo["features"] = agusan_features
+
+        mapdata = mt.copy()
+        mapdata["map_name"] = mapdata[muni_col].map(_normalise_muni)
+        boundary_names = {feature["id"] for feature in agusan_features}
+        unmatched = sorted(set(mapdata["map_name"]) - boundary_names)
+        matched_data = mapdata[mapdata["map_name"].isin(boundary_names)].copy()
+        if matched_data.empty:
+            raise ValueError("Survey municipality names did not match the returned boundary names.")
+
+        fig_map = px.choropleth_map(
+            matched_data, geojson=geo, locations="map_name", featureidkey="id", color=metric_col,
+            hover_name=muni_col,
+            hover_data={"Respondents": True, metric_col: ":.2f", "map_name": False},
+            map_style="carto-positron", center={"lat": 8.55, "lon": 126.0}, zoom=7, opacity=0.65,
             title=f"Agusan del Sur – {metric_label}"
         )
-        fig_map.update_layout(margin={"r":0,"t":45,"l":0,"b":0})
-        st.plotly_chart(fig_map,use_container_width=True)
+        fig_map.update_layout(margin={"r": 0, "t": 45, "l": 0, "b": 0})
+        st.plotly_chart(fig_map, use_container_width=True)
+        if unmatched:
+            st.warning("Some municipality names did not match the boundary layer: " + ", ".join(unmatched))
+        st.caption("Map shading represents respondent-reported survey values by municipality, not verified facility locations, vaccine stock, or measured travel routes. Boundary geometry is sourced from the ArcGIS Philippine City/Municipality Administrative Boundary service.")
     except Exception as map_error:
         st.warning(f"Municipality boundary map could not be loaded: {map_error}")
-        st.caption("The exact municipality-level accessibility values are available in the table and CSV above. The map requires the public GeoJSON boundary file and internet access.")
-    st.caption("The municipality table provides the exact survey values used for the accessibility map. Boundary matching must be checked against the official municipal names.")
+        st.caption("The municipality accessibility table and CSV remain the authoritative survey results. The map requires internet access to the ArcGIS boundary service; no survey values are changed when the map is unavailable.")
+    st.caption("Municipality-level values are calculated from the uploaded survey responses. The map is a descriptive geographic display only.")
 
 with tab4:
     st.subheader("Risk Level Distribution")
