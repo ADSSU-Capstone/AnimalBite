@@ -6,6 +6,7 @@ import plotly.graph_objects as go
 import requests
 import warnings
 import json
+import re
 from sklearn.model_selection import cross_validate, StratifiedKFold
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
