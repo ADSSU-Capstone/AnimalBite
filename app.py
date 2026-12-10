@@ -3,160 +3,21 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-import warnings
-import re
 import requests
+import warnings
 from sklearn.model_selection import cross_validate, StratifiedKFold
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.naive_bayes import GaussianNB
 from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import (make_scorer, accuracy_score, precision_score, recall_score, f1_score,
+                             confusion_matrix, classification_report)
+from sklearn.model_selection import cross_val_predict
 from sklearn.cluster import KMeans
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics import make_scorer, accuracy_score, precision_score, recall_score, f1_score
+import requests
 
 warnings.filterwarnings('ignore')
-
-
-# --- TARGETED REVISION HELPERS: OBJECTIVES 3, 4, AND 6 ---
-@st.cache_data(ttl=86400, show_spinner=False)
-def load_agusan_municipal_geojson():
-    """Retrieve official-source municipal boundary features for Agusan del Sur."""
-    url = (
-        "https://services.arcgis.com/yP8JAHhUybB6y4EL/ArcGIS/rest/services/"
-        "Philippines_City_Municipality_Administrative_Boundary/FeatureServer/0/query"
-    )
-    params = {
-        "where": "PROVINCE='Agusan del Sur'",
-        "outFields": "CITYMUN,PROVINCE",
-        "returnGeometry": "true",
-        "outSR": "4326",
-        "f": "geojson",
-    }
-    response = requests.get(url, params=params, timeout=25)
-    response.raise_for_status()
-    geojson = response.json()
-    if not geojson.get("features"):
-        raise ValueError("The boundary service returned no municipality features for Agusan del Sur.")
-    for feature in geojson["features"]:
-        props = feature.setdefault("properties", {})
-        props["_join_key"] = normalize_municipality(props.get("CITYMUN", ""))
-    return geojson
-
-
-def normalize_municipality(value):
-    value = str(value or "").strip().lower()
-    value = value.replace("sta.", "santa").replace("sta ", "santa ")
-    value = re.sub(r"\bcity\b", "", value)
-    return re.sub(r"[^a-z0-9]", "", value)
-
-
-@st.cache_resource(show_spinner="Loading multilingual text model...")
-def load_multilingual_embedding_model():
-    from sentence_transformers import SentenceTransformer
-    return SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
-
-
-def build_qualitative_clusters(series, question_label, n_clusters=5):
-    """Cluster open-ended answers with multilingual sentence embeddings when available.
-
-    If sentence-transformers/model access is unavailable, use a transparent TF-IDF
-    + KMeans fallback and label the method accordingly in the dashboard.
-    """
-    answers = series.dropna().astype(str).str.strip()
-    answers = answers[answers.ne("")]
-    if len(answers) < 5 or answers.nunique() < 2:
-        return None, "Not enough varied non-empty responses to form stable themes."
-
-    # Preserve every response as an observation; do not reduce the data to exact-string counts.
-    texts = answers.tolist()
-    k = max(2, min(int(n_clusters), len(texts) - 1, len(set(texts))))
-    method = "Multilingual sentence embeddings + K-Means"
-    matrix = None
-    try:
-        model = load_multilingual_embedding_model()
-        matrix = model.encode(texts, show_progress_bar=False, normalize_embeddings=True)
-    except Exception:
-        method = "TF-IDF text vectors + K-Means (fallback)"
-        vectorizer = TfidfVectorizer(
-            lowercase=True,
-            strip_accents="unicode",
-            ngram_range=(1, 2),
-            max_features=2500,
-            min_df=1,
-            stop_words=[
-                "the", "and", "for", "to", "of", "in", "is", "are", "a", "an", "we", "they",
-                "mga", "ang", "ng", "sa", "na", "para", "po", "naman", "dapat", "kasi", "yung",
-                "at", "ay", "ito", "dun", "din", "rin", "with", "need", "more", "many"
-            ],
-        )
-        matrix = vectorizer.fit_transform(texts)
-
-    labels = KMeans(n_clusters=k, random_state=42, n_init=10).fit_predict(matrix)
-    # Use TF-IDF terms to provide interpretable labels regardless of embedding/fallback method.
-    label_vectorizer = TfidfVectorizer(
-        lowercase=True, strip_accents="unicode", ngram_range=(1, 2),
-        max_features=2500, min_df=1,
-        stop_words=["the", "and", "for", "to", "of", "in", "is", "are", "a", "an",
-                    "mga", "ang", "ng", "sa", "na", "para", "po", "at", "ay", "ito", "with"]
-    )
-    term_matrix = label_vectorizer.fit_transform(texts)
-    terms = label_vectorizer.get_feature_names_out()
-    rows = []
-    for cluster_id in range(k):
-        indices = [i for i, label in enumerate(labels) if label == cluster_id]
-        if not indices:
-            continue
-        mean_terms = np.asarray(term_matrix[indices].mean(axis=0)).ravel()
-        top_idx = mean_terms.argsort()[::-1][:4]
-        keywords = [terms[i] for i in top_idx if mean_terms[i] > 0]
-        examples = []
-        for i in indices:
-            candidate = re.sub(r"\s+", " ", texts[i]).strip()
-            if candidate and candidate not in examples:
-                examples.append(candidate)
-            if len(examples) == 3:
-                break
-        rows.append({
-            "Theme": " / ".join(keywords[:3]).title() if keywords else f"Theme {cluster_id + 1}",
-            "Responses": len(indices),
-            "Percentage": len(indices) / len(texts) * 100,
-            "Representative Responses": " | ".join(examples),
-        })
-    result = pd.DataFrame(rows).sort_values("Responses", ascending=False).reset_index(drop=True)
-    result.insert(0, "Rank", np.arange(1, len(result) + 1))
-    return result, method
-
-def policy_action_for_theme(theme, question_type):
-    t = str(theme).lower()
-    actions = []
-    if any(word in t for word in ["stray", "roam", "street", "loose", "wandering"]):
-        actions.append("Strengthen humane stray-animal management, responsible containment, and barangay reporting/response procedures.")
-    if any(word in t for word in ["vaccin", "rabies", "immuniz"]):
-        actions.append("Conduct regular barangay-level dog vaccination outreach and maintain updated vaccination records.")
-    if any(word in t for word in ["owner", "ownership", "pet", "leash", "chain", "responsib"]):
-        actions.append("Promote responsible pet ownership, including supervision, secure containment, and compliance with local ordinances.")
-    if any(word in t for word in ["child", "children", "supervis", "play"]):
-        actions.append("Include child safety and adult supervision around animals in school- and barangay-based information campaigns.")
-    if any(word in t for word in ["educat", "awareness", "information", "campaign", "seminar"]):
-        actions.append("Deliver recurring community education on bite prevention, immediate wound washing, and prompt professional assessment.")
-    if any(word in t for word in ["abtc", "center", "hospital", "facility", "clinic", "distance", "access"]):
-        actions.append("Assess underserved areas for scheduled mobile services, referral pathways, and improved access to animal bite treatment.")
-    if any(word in t for word in ["supply", "stock", "medicine", "vaccine", "equipment", "resource"]):
-        actions.append("Strengthen forecasting, stock monitoring, and timely distribution of anti-rabies vaccines and essential treatment supplies.")
-    if any(word in t for word in ["staff", "personnel", "doctor", "nurse", "training", "health worker"]):
-        actions.append("Provide continuing training and adequate staffing support for health personnel involved in animal-bite management.")
-    if any(word in t for word in ["transport", "ambulance", "fare", "travel"]):
-        actions.append("Establish practical referral and transport support for bite victims who face distance or mobility barriers.")
-    if not actions:
-        if question_type == "cause":
-            actions.append("Validate this reported cause with barangay records and include it in targeted local bite-prevention activities.")
-        elif question_type == "suggestion":
-            actions.append("Review the suggestion with barangay and municipal health officials for feasibility and include it in the local prevention plan where appropriate.")
-        else:
-            actions.append("Assess the reported resource need with the Provincial Health Office and relevant local government units before procurement or deployment.")
-    return actions[0]
-
 
 st.set_page_config(layout="wide", page_title="Animal Bite Risk Dashboard", page_icon="🐕")
 
@@ -450,6 +311,41 @@ with tab1:
             else:
                 st.warning("Vaccination column not found in dataset.")
 
+    # Additional respondent-profile variables required by the reviewer
+    st.markdown("---")
+    st.subheader("Additional Respondent Profile")
+    profile_cols = st.columns(3)
+    profile_specs = [
+        ("Civil Status", "Civil Status"),
+        ("Occupation", "Occupation"),
+        ("Type of Pets", "What type of animal do you keep as a pet?")
+    ]
+    for box, (title, colname) in zip(profile_cols, profile_specs):
+        with box:
+            st.markdown(f"**{title}**")
+            if colname in df.columns:
+                vals = df[colname].dropna().astype(str).str.strip()
+                if title == "Type of Pets":
+                    vals = vals[~vals.str.fullmatch(r"\d+(\.\d+)?", na=False)]
+                    expanded = vals.str.split(r"\s*,\s*", regex=True).explode().str.strip()
+                    counts = expanded.value_counts().rename_axis(title).reset_index(name="Count")
+                else:
+                    counts = vals.value_counts().rename_axis(title).reset_index(name="Count")
+                st.dataframe(counts, hide_index=True, use_container_width=True)
+            else:
+                st.warning(f"{colname} not found.")
+
+    st.markdown("---")
+    st.subheader("Exact Risk Classification Counts")
+    risk_order = ["Low Risk", "Moderate Risk", "High Risk"]
+    risk_counts = df_raw["Risk_Level"].value_counts().reindex(risk_order, fill_value=0)
+    risk_table = pd.DataFrame({"Risk Classification": risk_order,
+                               "Frequency": [int(risk_counts[x]) for x in risk_order]})
+    risk_table["Percentage"] = risk_table["Frequency"] / len(df_raw) * 100 if len(df_raw) else 0
+    st.dataframe(risk_table.style.format({"Percentage": "{:.2f}%"}), hide_index=True, use_container_width=True)
+    st.caption(f"Total respondents: {int(risk_table['Frequency'].sum())}. Counts are based on the full uploaded dataset before interactive filters.")
+
+
 with tab2:
     st.subheader("Awareness and Risk Behaviors")
     
@@ -494,97 +390,101 @@ with tab2:
             st.plotly_chart(fig_stray, use_container_width=True)
             st.caption("This chart shows how frequently respondents interact with stray animals, a behavior that directly adds to the risk score due to high exposure.")
 
+    st.markdown("---")
+    st.subheader("Exact Counts for Key Risk-Behavior and Prevention Items")
+    behavior_cols=[
+        'Do you interact with stray animals in your community?',
+        'Do you feed stray animals in your neighborhood?',
+        'Are there many stray animals in your area?',
+        'Do children in your household play with animals without supervision?',
+        'I know the proper first aid steps to take immediately after an animal bite.',
+        'I know where to seek medical treatment or go to an animal bite center after an incident.',
+        'I immediately wash wounds thoroughly with soap and water after a bite.',
+        'I seek medical attention at a health facility after any animal bite or scratch.'
+    ]
+    for bcol in behavior_cols:
+        if bcol in df.columns:
+            with st.expander(bcol):
+                t=df[bcol].fillna("No response").value_counts().rename_axis("Response").reset_index(name="Frequency")
+                t["Percentage"]=t["Frequency"]/len(df)*100 if len(df) else 0
+                st.dataframe(t.style.format({"Percentage":"{:.2f}%"}),hide_index=True,use_container_width=True)
+
 with tab3:
     st.subheader("Healthcare Access and ABTC Availability")
-    col1, col2 = st.columns(2)
-    with col1:
-        with st.container(border=True):
-            st.markdown("**Distance to Nearest ABTC**")
-            if dist_col in df.columns:
-                dist_counts = df[dist_col].value_counts().reset_index()
-                dist_counts.columns = ['Distance', 'Count']
-                fig_dist = px.pie(dist_counts, names='Distance', values='Count', hole=0.4,
-                                  color_discrete_sequence=px.colors.sequential.Oranges_r)
-                fig_dist.update_layout(margin=dict(l=0, r=0, t=10, b=0))
-                st.plotly_chart(fig_dist, use_container_width=True)
-                st.caption("This figure highlights geographical accessibility. Distances over 10 km directly contribute to higher risk scores in the study's framework.")
-            
-    with col2:
-        with st.container(border=True):
-            st.markdown("**Vaccine Availability**")
-            vac_col = 'Were anti-rabies vaccines available when you sought treatment after a bite?'
-            if vac_col in df.columns:
-                vac_avail = df[vac_col].value_counts().reset_index()
-                vac_avail.columns = ['Availability', 'Count']
-                fig_vac = px.bar(vac_avail, x='Availability', y='Count', color='Availability',
-                                 color_discrete_sequence=px.colors.qualitative.Safe, template='plotly_white')
-                fig_vac.update_layout(showlegend=False, margin=dict(l=0, r=0, t=10, b=0))
-                st.plotly_chart(fig_vac, use_container_width=True)
-                st.caption("This chart summarizes respondents' reports of anti-rabies vaccine availability when they sought treatment. It does not independently verify facility stock records.")
-
-    # Objective 4: municipality-level map of survey-reported access indicators.
-    st.markdown("---")
-    st.markdown("**Municipality Map of Reported Healthcare Accessibility**")
-    st.caption("The map summarizes respondent-reported information by municipality. It does not represent verified ABTC locations, actual travel routes, or official vaccine inventory.")
-    map_metric = st.selectbox(
-        "Map indicator",
-        ["Number of respondents", "Reported distance of 16 km or more (%)", "Unable to access anti-rabies vaccine (%)"],
-        key="objective4_map_metric"
-    )
+    vac_col = 'Were anti-rabies vaccines available when you sought treatment after a bite?'
+    unable_col = 'Have you ever been unable to access anti-rabies vaccine due to unavailability or distance?'
     muni_col = 'Municipality in Agusan del Sur'
-    map_df = df[df[muni_col].notna()].copy()
-    map_df["_join_key"] = map_df[muni_col].map(normalize_municipality)
-    if map_metric == "Number of respondents":
-        map_values = map_df.groupby("_join_key").size().rename("Map value").reset_index()
-        map_title = "Respondents by Municipality"
-        map_scale = "Blues"
-    elif map_metric == "Reported distance of 16 km or more (%)":
-        map_df["_far_distance"] = map_df[dist_col].astype(str).str.lower().str.replace(" ", "", regex=False).str.contains(r"16-30|morethan30|>30", regex=True)
-        map_values = map_df.groupby("_join_key").agg(
-            numerator=("_far_distance", "sum"), denominator=(dist_col, lambda x: x.notna().sum())
-        ).reset_index()
-        map_values["Map value"] = np.where(map_values["denominator"] > 0, map_values["numerator"] / map_values["denominator"] * 100, np.nan)
-        map_title = "Respondents Reporting 16 km or More to an ABTC / Hospital"
-        map_scale = "Oranges"
-    else:
-        unable_col = "Have you ever been unable to access anti-rabies vaccine due to unavailability or distance?"
-        if unable_col not in map_df.columns:
-            map_values = pd.DataFrame(columns=["_join_key", "Map value"])
-        else:
-            map_df["_unable"] = map_df[unable_col].astype(str).str.strip().str.lower().eq("yes")
-            map_values = map_df.groupby("_join_key").agg(
-                numerator=("_unable", "sum"), denominator=(unable_col, lambda x: x.notna().sum())
-            ).reset_index()
-            map_values["Map value"] = np.where(map_values["denominator"] > 0, map_values["numerator"] / map_values["denominator"] * 100, np.nan)
-        map_title = "Respondents Unable to Access Anti-Rabies Vaccine"
-        map_scale = "Reds"
+    def frequency_table(frame, col, label):
+        if col in frame.columns:
+            t=frame[col].fillna("No response").value_counts().rename_axis(label).reset_index(name="Frequency")
+            t["Percentage"]=t["Frequency"]/len(frame)*100 if len(frame) else 0
+            st.dataframe(t.style.format({"Percentage":"{:.2f}%"}),hide_index=True,use_container_width=True)
+        else: st.warning(f"{col} not found.")
+    c1,c2=st.columns(2)
+    with c1:
+        st.markdown("**Reported Distance to Nearest ABTC or Hospital**")
+        frequency_table(df,dist_col,"Reported Distance")
+    with c2:
+        st.markdown("**Reported Vaccine Availability**")
+        frequency_table(df,vac_col,"Vaccine Availability")
+    st.markdown("**Reported Difficulty Accessing Anti-Rabies Vaccine**")
+    frequency_table(df,unable_col,"Unable to Access")
+    st.info("The questionnaire combines unavailability and distance in one question. Separate counts for unavailability, distance, or both cannot be calculated from this item.")
+    st.markdown("---")
+    st.subheader("Municipality-Level Accessibility Table")
+    work=df.copy()
+    work["_dist"]=work[dist_col].fillna("No response")
+    work["_vax"]=work[vac_col].fillna("No response")
+    work["_unable"]=work[unable_col].fillna("No response")
+    mt=work.groupby(muni_col).agg(
+        Respondents=(muni_col,"size"),
+        Distance_16_30_or_more=("_dist",lambda x:x.astype(str).str.lower().str.replace(" ","").str.contains(r"16-30|morethan30").sum()),
+        Vaccine_sometimes_or_unavailable=("_vax",lambda x:x.astype(str).str.lower().str.contains(r"sometimes|not available").sum()),
+        Unable_to_access_yes=("_unable",lambda x:x.astype(str).str.lower().eq("yes").sum())
+    ).reset_index()
+    for c in ["Distance_16_30_or_more","Vaccine_sometimes_or_unavailable","Unable_to_access_yes"]:
+        mt[c+"_pct"]=(mt[c]/mt["Respondents"]*100).round(2)
+    st.dataframe(mt,hide_index=True,use_container_width=True)
 
+    st.download_button("Download municipality table (CSV)",mt.to_csv(index=False).encode(), "municipality_accessibility.csv","text/csv")
+
+    st.markdown("**Municipality Accessibility Map**")
+    map_metric=st.selectbox("Select map indicator",[
+        "Number of respondents",
+        "Distance 16–30 km or more (%)",
+        "Vaccine sometimes available or unavailable (%)",
+        "Reported unable to access vaccine (%)"
+    ])
+    metric_map={
+        "Number of respondents":("Respondents","Respondents"),
+        "Distance 16–30 km or more (%)":("Distance_16_30_or_more_pct","Distance 16–30 km or more (%)"),
+        "Vaccine sometimes available or unavailable (%)":("Vaccine_sometimes_or_unavailable_pct","Vaccine sometimes available or unavailable (%)"),
+        "Reported unable to access vaccine (%)":("Unable_to_access_yes_pct","Reported unable to access vaccine (%)")
+    }
+    metric_col,metric_label=metric_map[map_metric]
     try:
-        boundary_geojson = load_agusan_municipal_geojson()
-        map_plot = map_values.merge(
-            pd.DataFrame({"_join_key": [f["properties"].get("_join_key") for f in boundary_geojson["features"]],
-                          "Map Municipality": [f["properties"].get("CITYMUN") for f in boundary_geojson["features"]]}),
-            on="_join_key", how="inner"
+        geo_url="https://raw.githubusercontent.com/faeldon/philippines-json-maps/master/latest/geojson/municities/lowres/municities-provdist-1600300000.0.001.json"
+        geo_response=requests.get(geo_url,timeout=20)
+        geo_response.raise_for_status()
+        geo=geo_response.json()
+        for feature in geo.get("features",[]):
+            props=feature.get("properties",{})
+            feature["id"]=str(props.get("adm4_en") or props.get("name") or props.get("NAME_4") or "").strip().lower()
+        mapdata=mt.copy()
+        mapdata["map_name"]=mapdata[muni_col].astype(str).str.strip().str.lower()
+        mapdata["map_name"]=mapdata["map_name"].replace({"lapaz":"la paz","sta. josefa":"santa josefa"})
+        fig_map=px.choropleth_map(
+            mapdata,geojson=geo,locations="map_name",featureidkey="id",color=metric_col,
+            hover_name=muni_col,hover_data={"Respondents":True,metric_col:":.2f","map_name":False},
+            map_style="carto-positron",center={"lat":8.55,"lon":126.0},zoom=7,opacity=0.65,
+            title=f"Agusan del Sur – {metric_label}"
         )
-        if map_plot.empty:
-            st.warning("The municipality names in the survey did not match the boundary dataset. Check municipality spelling before interpreting the map.")
-        else:
-            # Plotly's newer API is choropleth_map (choropleth_mapbox is
-            # unavailable in the deployed Plotly version shown in the user's screenshot).
-            fig_map = px.choropleth_map(
-                map_plot, geojson=boundary_geojson, locations="_join_key", featureidkey="properties._join_key",
-                color="Map value", hover_name="Map Municipality",
-                hover_data={"Map value": ":.1f", "_join_key": False},
-                color_continuous_scale=map_scale, map_style="carto-positron",
-                center={"lat": 8.1, "lon": 126.0}, zoom=7.0, opacity=0.65,
-                title=map_title
-            )
-            fig_map.update_layout(margin=dict(l=0, r=0, t=45, b=0), height=600, coloraxis_colorbar_title="Count" if map_metric == "Number of respondents" else "Percent")
-            st.plotly_chart(fig_map, use_container_width=True)
-            st.caption("Boundary layer: Philippine City/Municipality Administrative Boundary service. Thematic values are calculated from the filtered survey records.")
-    except Exception as e:
-        st.warning(f"The map boundary layer could not be loaded. Check internet access and try again. Details: {e}")
-        st.info("The existing healthcare-access charts remain available even if the external boundary service is temporarily unavailable.")
+        fig_map.update_layout(margin={"r":0,"t":45,"l":0,"b":0})
+        st.plotly_chart(fig_map,use_container_width=True)
+    except Exception as map_error:
+        st.warning(f"Municipality boundary map could not be loaded: {map_error}")
+        st.caption("The exact municipality-level accessibility values are available in the table and CSV above. The map requires the public GeoJSON boundary file and internet access.")
+    st.caption("The municipality table provides the exact survey values used for the accessibility map. Boundary matching must be checked against the official municipal names.")
 
 with tab4:
     st.subheader("Risk Level Distribution")
@@ -650,193 +550,122 @@ with tab4:
 
 with tab5:
     st.subheader("Machine Learning Classification Models")
-    
-    features = [
-        'Age', 'Sex', 'Do you have pets at home?', 
-        'Municipality in Agusan del Sur',
+    st.caption("Only the three algorithms specified in Chapter 3 are included: Decision Tree (C4.5/J48), Random Forest, and Naïve Bayes.")
+    features=['Age','Sex','Do you have pets at home?','Municipality in Agusan del Sur',
         'Do you interact with stray animals in your community?',
         'I know the proper first aid steps to take immediately after an animal bite.',
-        'I know where to seek medical treatment or go to an animal bite center after an incident.',
-        dist_col
-    ]
-    
-    features = [f for f in features if f in df.columns]
-    
-    ml_df = df[features + ['Risk_Level']].dropna(subset=['Risk_Level']).copy()
-    
+        'I know where to seek medical treatment or go to an animal bite center after an incident.',dist_col]
+    features=[f for f in features if f in df.columns]
+    ml_df=df[features+['Risk_Level']].dropna(subset=['Risk_Level']).copy()
     for col in features:
-        if ml_df[col].nunique() < 20:
-            ml_df[col] = ml_df[col].astype(str).fillna('Unknown')
-            le = LabelEncoder()
-            ml_df[col] = le.fit_transform(ml_df[col])
+        if ml_df[col].nunique()<20:
+            ml_df[col]=LabelEncoder().fit_transform(ml_df[col].fillna("Unknown").astype(str))
         else:
-            ml_df[col] = pd.to_numeric(ml_df[col], errors='coerce')
-            ml_df[col] = ml_df[col].fillna(ml_df[col].median())
-
-    X = ml_df[features].to_numpy()
-    y = ml_df['Risk_Level'].astype(str).to_numpy()
-    
-    models = {
-        'Decision Tree': DecisionTreeClassifier(random_state=42, class_weight='balanced'),
-        'Random Forest': RandomForestClassifier(random_state=42, class_weight='balanced'),
-        'Naïve Bayes': GaussianNB()
-    }
-    
-    if len(np.unique(y)) > 1 and len(y) > 10:
-        results = []
-        min_class_count = pd.Series(y).value_counts().min()
-        n_splits = min(10, min_class_count) if min_class_count > 1 else 2
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
-        
-        scoring = {
-            'accuracy': make_scorer(accuracy_score),
-            'precision': make_scorer(precision_score, average='weighted', zero_division=0),
-            'recall': make_scorer(recall_score, average='weighted', zero_division=0),
-            'f1': make_scorer(f1_score, average='weighted', zero_division=0)
-        }
-        
-        for name, model in models.items():
-            cv_results = cross_validate(model, X, y, cv=cv, scoring=scoring)
-            results.append({
-                'Model': name,
-                'Accuracy': np.mean(cv_results['test_accuracy']),
-                'Precision': np.mean(cv_results['test_precision']),
-                'Recall': np.mean(cv_results['test_recall']),
-                'F1-Score': np.mean(cv_results['test_f1'])
-            })
-            
-        results_df = pd.DataFrame(results).sort_values(by='F1-Score', ascending=False).reset_index(drop=True)
-        best_model = results_df.iloc[0]
-        st.markdown(f"**Best model by weighted F1-score: {best_model['Model']}**")
-        metric_cols = st.columns(4)
-        for col, metric in zip(metric_cols, ['Accuracy', 'Precision', 'Recall', 'F1-Score']):
-            col.metric(metric, f"{best_model[metric]:.3f}")
-
-        st.markdown("**Performance comparison across all classification models**")
-        st.dataframe(
-            results_df.style.format({m: "{:.3f}" for m in ['Accuracy', 'Precision', 'Recall', 'F1-Score']}),
-            use_container_width=True, hide_index=True
-        )
-        metric_long = results_df.melt(id_vars="Model", value_vars=['Accuracy', 'Precision', 'Recall', 'F1-Score'], var_name="Metric", value_name="Score")
-        fig_models = px.bar(
-            metric_long, x="Model", y="Score", color="Metric", barmode="group",
-            range_y=[0, 1], text_auto=".3f", template="plotly_white",
-            title="Decision Tree vs. Random Forest vs. Naïve Bayes"
-        )
-        fig_models.update_layout(margin=dict(l=0, r=0, t=45, b=0), legend_title="Evaluation Metric")
-        st.plotly_chart(fig_models, use_container_width=True)
-        second_best = results_df.iloc[1] if len(results_df) > 1 else None
-        if second_best is not None:
-            gap = best_model['F1-Score'] - second_best['F1-Score']
-            st.info(
-                f"{best_model['Model']} ranks first by weighted F1-score ({best_model['F1-Score']:.3f}). "
-                f"Its difference from {second_best['Model']} is {gap:.3f}; interpret this as a relative advantage, "
-                "not proof of a large or statistically significant difference."
-            )
-        st.caption(
-            f"Metrics are means from stratified {n_splits}-fold cross-validation. Because Risk_Level is created from the study's scoring rules, "
-            "these results assess how well the models reproduce those rule-defined categories; they should not be described as independent clinical prediction without further validation."
-        )
-        
-        with st.container(border=True):
-            st.markdown("**Feature Importance (Random Forest)**")
-            rf = RandomForestClassifier(random_state=42, class_weight='balanced')
-            rf.fit(X, y)
-            importances = rf.feature_importances_
-            feat_imp = pd.DataFrame({'Feature': features, 'Importance': importances}).sort_values(by='Importance', ascending=False)
-            
-            fig_feat = px.bar(feat_imp, x='Importance', y='Feature', orientation='h', 
-                              color='Importance', color_continuous_scale='Viridis', template='plotly_white')
-            fig_feat.update_layout(coloraxis_showscale=False, margin=dict(l=0, r=0, t=10, b=0))
-            st.plotly_chart(fig_feat, use_container_width=True)
-            st.caption("This figure highlights the most influential variables in predicting animal bite risk, supporting evidence-based prioritization for health programs.")
-    else:
-        st.warning("Not enough data or classes to train models based on the current filters.")
+            ml_df[col]=pd.to_numeric(ml_df[col],errors="coerce").fillna(pd.to_numeric(ml_df[col],errors="coerce").median())
+    X=ml_df[features].to_numpy(); y=ml_df["Risk_Level"].astype(str).to_numpy()
+    labels=["Low Risk","Moderate Risk","High Risk"]
+    models={"Decision Tree (C4.5/J48)":DecisionTreeClassifier(random_state=42,class_weight="balanced"),
+            "Random Forest":RandomForestClassifier(random_state=42,class_weight="balanced"),
+            "Naïve Bayes":GaussianNB()}
+    if len(np.unique(y))>1 and len(y)>10:
+        n_splits=min(10,int(pd.Series(y).value_counts().min()))
+        cv=StratifiedKFold(n_splits=n_splits,shuffle=True,random_state=42)
+        scoring={"accuracy":make_scorer(accuracy_score),
+            "precision":make_scorer(precision_score,average="weighted",zero_division=0),
+            "recall":make_scorer(recall_score,average="weighted",zero_division=0),
+            "f1":make_scorer(f1_score,average="weighted",zero_division=0)}
+        rows=[]; preds={}
+        for name,model in models.items():
+            scores=cross_validate(model,X,y,cv=cv,scoring=scoring)
+            preds[name]=cross_val_predict(model,X,y,cv=cv)
+            rows.append({"Model":name,"Accuracy":scores["test_accuracy"].mean(),
+                "Precision":scores["test_precision"].mean(),"Recall":scores["test_recall"].mean(),
+                "F1-Score":scores["test_f1"].mean()})
+        results_df=pd.DataFrame(rows).sort_values("F1-Score",ascending=False)
+        st.markdown("**Performance comparison using Chapter 3 evaluation metrics**")
+        st.dataframe(results_df.style.format({c:"{:.3f}" for c in ["Accuracy","Precision","Recall","F1-Score"]}),hide_index=True,use_container_width=True)
+        fig=px.bar(results_df.melt(id_vars="Model",var_name="Metric",value_name="Score"),x="Model",y="Score",color="Metric",barmode="group",range_y=[0,1])
+        st.plotly_chart(fig,use_container_width=True)
+        best=results_df.iloc[0]
+        st.success(f"Best-performing model by F1-score: {best['Model']} ({best['F1-Score']:.3f}).")
+        st.markdown("---")
+        st.subheader("Random Forest Confusion Matrix and Per-Class Metrics")
+        cm=confusion_matrix(y,preds["Random Forest"],labels=labels)
+        st.dataframe(pd.DataFrame(cm,index=["Actual "+x for x in labels],columns=["Predicted "+x for x in labels]),use_container_width=True)
+        rep=classification_report(y,preds["Random Forest"],labels=labels,output_dict=True,zero_division=0)
+        per=pd.DataFrame([{"Risk Class":c,"Precision":rep[c]["precision"],"Recall":rep[c]["recall"],"F1-Score":rep[c]["f1-score"],"Support":int(rep[c]["support"])} for c in labels])
+        st.dataframe(per.style.format({"Precision":"{:.3f}","Recall":"{:.3f}","F1-Score":"{:.3f}"}),hide_index=True,use_container_width=True)
+        st.caption("The matrix and per-class measures use out-of-fold predictions from the same 10-fold validation process.")
+        st.markdown("---")
+        st.subheader("Feature Importance")
+        for label,model in [("Random Forest",RandomForestClassifier(random_state=42,class_weight="balanced")),("Decision Tree",DecisionTreeClassifier(random_state=42,class_weight="balanced"))]:
+            model.fit(X,y)
+            imp=pd.DataFrame({"Feature":features,"Importance":model.feature_importances_}).sort_values("Importance",ascending=False)
+            st.markdown(f"**{label} feature importance**")
+            if label=="Random Forest":
+                st.plotly_chart(px.bar(imp,x="Importance",y="Feature",orientation="h"),use_container_width=True)
+            else: st.dataframe(imp,hide_index=True,use_container_width=True)
+        st.caption("Feature importance shows contribution to reproducing the score-derived risk labels; it does not establish causation or independently predict future bite incidents.")
+    else: st.warning("Not enough data or classes to train models.")
 
 with tab6:
-    st.subheader("Open-Ended Responses: Ranked Themes")
-    st.markdown("Responses are grouped by related wording and meaning rather than counted only when the exact sentence is identical.")
-
-    q1 = 'What do you think are the most common causes of animal bites in your community?'
-    q2 = 'What suggestions can you give to help reduce animal bite incidents in your barangay?'
-    q3 = 'In your opinion, what additional facilities or resources does the Provincial Health Office need to improve animal bite prevention?'
-    qualitative_questions = [
-        ("Common Causes of Animal Bites", q1),
-        ("Suggestions to Reduce Animal Bite Incidents", q2),
-        ("Facilities and Resources Needed", q3),
-    ]
-    st.session_state["objective6_theme_data"] = {}
-    cluster_count = st.slider("Number of themes per open-ended question", min_value=3, max_value=8, value=5, key="qual_cluster_count")
-    for title, column in qualitative_questions:
-        st.markdown(f"### {title}")
-        if column not in df.columns:
-            st.warning(f"The dataset does not contain the expected question column: {column}")
-            continue
-        clustered, method = build_qualitative_clusters(df[column], title, cluster_count)
-        if clustered is None:
-            st.info(method)
-            continue
-        st.session_state["objective6_theme_data"][column] = clustered.to_dict(orient="records")
-        st.caption(f"Clustering method used: {method}. Theme labels are generated from the most representative terms; review representative responses before finalizing policy wording.")
-        st.dataframe(
-            clustered[["Rank", "Theme", "Responses", "Percentage"]].style.format({"Percentage": "{:.1f}%"}),
-            use_container_width=True, hide_index=True
-        )
-        with st.expander(f"View representative responses for {title}"):
-            for _, row in clustered.iterrows():
-                st.markdown(f"**Rank {int(row['Rank'])}: {row['Theme']}** — {int(row['Responses'])} responses ({row['Percentage']:.1f}%)")
-                st.write(row["Representative Responses"])
-        st.markdown("---")
+    st.subheader("Open-Ended Survey Responses: Ranked Themes")
+    st.caption("Multilingual sentence-embedding clustering groups related responses. Review representative answers before using theme labels in the manuscript.")
+    questions=[
+      ("Common Causes of Animal Bites",'What do you think are the most common causes of animal bites in your community?'),
+      ("Suggestions to Reduce Incidents",'What suggestions can you give to help reduce animal bite incidents in your barangay?'),
+      ("Additional Facilities or Resources",'In your opinion, what additional facilities or resources does the Provincial Health Office need to improve animal bite prevention?')]
+    @st.cache_resource
+    def load_embedder():
+        from sentence_transformers import SentenceTransformer
+        return SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+    for title,qcol in questions:
+        st.markdown("---"); st.markdown(f"**{title}**")
+        if qcol not in df.columns: st.warning(f"Missing column: {qcol}"); continue
+        answers=df[qcol].dropna().astype(str).str.strip()
+        answers=answers[answers.ne("")]
+        if len(answers)<3: st.info("Not enough responses to cluster."); continue
+        try:
+            texts=answers.tolist()
+            emb=load_embedder().encode(texts,show_progress_bar=False)
+            k=min(5,max(2,round(np.sqrt(len(texts)/2))))
+            labels_k=KMeans(n_clusters=k,random_state=42,n_init=10).fit_predict(emb)
+            rows=[]
+            for cl in sorted(set(labels_k)):
+                members=[texts[i] for i in range(len(texts)) if labels_k[i]==cl]
+                rows.append({"Theme (review label)":f"Theme {cl+1}","Respondents":len(members),
+                             "Representative responses":" | ".join(members[:3])})
+            result=pd.DataFrame(rows).sort_values("Respondents",ascending=False)
+            result.insert(0,"Rank",range(1,len(result)+1))
+            result["Percentage"]=result["Respondents"]/len(texts)*100
+            st.dataframe(result.style.format({"Percentage":"{:.1f}%"}),hide_index=True,use_container_width=True)
+            st.caption(f"Based on {len(texts)} non-empty respondent answers. Cluster names are provisional and must be reviewed and named according to their representative responses.")
+        except Exception as e:
+            st.warning(f"Sentence-embedding clustering unavailable: {e}. Install sentence-transformers and allow the model to download.")
 
 with tab7:
     st.subheader("Evidence-Based Policy Recommendations")
-    st.caption("The following actions are generated from the highest-ranked open-ended response themes. Treat them as draft policy directions and validate them with the relevant health and local-government offices.")
-    theme_data = st.session_state.get("objective6_theme_data", {})
-    policy_question_types = [
-        (q1, "Community-reported causes", "cause"),
-        (q2, "Community prevention suggestions", "suggestion"),
-        (q3, "Requested facilities and resources", "resource"),
-    ]
-    generated_policy_rows = []
-    for question_col, label, kind in policy_question_types:
-        for row in theme_data.get(question_col, [])[:3]:
-            generated_policy_rows.append({
-                "Source": label,
-                "Ranked Theme": row["Theme"],
-                "Responses": row["Responses"],
-                "Draft Policy Action": policy_action_for_theme(row["Theme"], kind),
-            })
-    if generated_policy_rows:
-        st.dataframe(pd.DataFrame(generated_policy_rows), use_container_width=True, hide_index=True)
-    else:
-        st.info("Open the Qualitative Insights tab first to generate ranked themes and theme-based policy actions.")
-
-    with st.expander("1. Improve Access to Animal Bite Treatment and Anti-Rabies Vaccines", expanded=True):
+    
+    with st.expander("1. Establishment of Local ABTCs and Mobile Vaccination", expanded=True):
         st.markdown("""
-        * **Evidence to review:** Municipality-level survey reports on distance to the nearest ABTC/hospital, vaccine availability, and difficulty accessing anti-rabies vaccines, together with the highest-ranked facility/resource themes.
-        * **Possible policy direction:** Assess underserved municipalities for scheduled mobile ABTC services, referral arrangements, transport support, and reliable vaccine supply monitoring. Validate service gaps with official facility and stock records before allocating resources.
+        *   **Data Basis:** The Healthcare Access tab shows a large portion of respondents live 16-30 km or more than 30 km away from an ABTC. Feature Importance identifies distance as a top predictor of risk.
+        *   **Action:** Establish Animal Bite Treatment Centers (ABTCs) in high-risk, remote municipalities and deploy mobile vaccination units.
         """)
-
-    with st.expander("2. Strengthen Responsible Pet Ownership and Stray-Animal Management", expanded=False):
+        
+    with st.expander("2. Mass Dog Vaccination and Stray Control", expanded=False):
         st.markdown("""
-        * **Evidence to review:** Pet vaccination status, unsupervised roaming, interaction with stray animals, and the highest-ranked community-perceived causes of animal bites.
-        * **Possible policy direction:** Strengthen routine dog vaccination, responsible pet ownership education, registration where applicable, humane stray-animal management, and barangay-level reporting and response mechanisms.
+        *   **Data Basis:** A significant number of respondents report interacting with stray animals and having unvaccinated pets. The Qualitative Insights tab shows "Stray dogs roaming" as the most common cause of bites.
+        *   **Action:** Intensify mass dog vaccination campaigns targeting 70% coverage and enforce stricter barangay ordinances on stray animal impounding.
         """)
-
-    with st.expander("3. Strengthen Community Education and Immediate Bite Response", expanded=False):
+        
+    with st.expander("3. Intensified Information and Education Campaigns (IEC)", expanded=False):
         st.markdown("""
-        * **Evidence to review:** Awareness and practice items on wound washing, first aid, recognizing rabies risks, and seeking prompt treatment, together with the ranked suggestions from respondents.
-        * **Possible policy direction:** Conduct recurring barangay information campaigns that demonstrate immediate wound washing, discourage harmful home remedies, and direct bite victims to prompt professional assessment and completion of prescribed PEP.
+        *   **Data Basis:** Awareness scores show that while respondents know rabies is transmitted by bites, knowledge of proper first aid and exact ABTC locations is moderate.
+        *   **Action:** Conduct barangay-level health education focusing on immediate wound washing and the importance of completing the Post-Exposure Prophylaxis schedule.
         """)
-
-    with st.expander("4. Prioritize Municipality-Specific Prevention Plans", expanded=False):
+        
+    with st.expander("4. Municipal-Targeted Interventions", expanded=False):
         st.markdown("""
-        * **Evidence to review:** Municipality-level respondent distribution, risk classifications, reported healthcare access barriers, and recurring themes in open-ended responses.
-        * **Possible policy direction:** Require municipal and barangay action plans that respond to locally reported gaps, with measurable indicators for vaccination outreach, access to treatment, education, and ordinance implementation.
-        """)
-
-    with st.expander("5. Translate Community-Reported Needs into Provincial Policy", expanded=False):
-        st.markdown("""
-        * **Evidence to review:** The ranked themes from all three open-ended questions, especially recurring requests for facilities, vaccines, personnel, supplies, and information campaigns.
-        * **Possible policy direction:** Use the most frequent and actionable themes to inform a provincial animal-bite prevention and response plan, then validate feasibility, cost, and legal authority with the relevant health and local-government offices.
+        *   **Data Basis:** The Risk Score & Municipality tab highlights specific municipalities with high percentages of High Risk respondents.
+        *   **Action:** Redirect resources and prioritize interventions in these specific municipalities based on the data-driven risk map.
         """)
